@@ -38,7 +38,7 @@ class InputError(ValueError):
 
 
 def money(value: str, label: str) -> Decimal:
-    if not re.fullmatch(r'-?\d+(?:\.\d{1,2})?', value.strip()):
+    if not re.fullmatch(r'[+-]?\d+(?:\.\d{1,2})?', value.strip()):
         raise InputError(f'{label}：金额格式无效：{value!r}')
     try:
         result = Decimal(value.strip())
@@ -594,7 +594,7 @@ def gui():
     from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title('银行流水合并工具 v5.4.1')
+    root.title('银行流水合并工具 v5.4.2')
     root.geometry('1020x730')
     root.minsize(950, 650)
     frame = ttk.Frame(root, padding=22)
@@ -729,7 +729,7 @@ def gui():
             messagebox.showerror('无法打开支持范围', '没有找到支持范围说明。请保留完整工具文件夹后重试。', parent=root)
             return
         window = tk.Toplevel(root)
-        window.title('支持范围 · 银行流水工具 v5.4.1')
+        window.title('支持范围 · 银行流水工具 v5.4.2')
         window.geometry('960x720')
         window.minsize(740, 520)
         window.transient(root)
