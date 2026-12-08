@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           "$PYTHON_BIN" -X utf8 -B tests/run_quarantine_launch_check.py \
             --package dist/bank-converter.zip \
-            --expected-package-sha256 83e85dcf14c3d42ade83e04cac30e213fe67dbb06cc1e30df567eec036594997 \
+            --expected-package-sha256 c5fde3e789c1098e304c3513be87ba7f9cbae8d006b64b7f0b545b3e916f7d65 \
             --expected-launcher-sha256 e21b230a6f7c80bf224c3609dbac0b72ba6de08713334ec66211248bbcf4e41e \
             --case '${{ matrix.case }}' \
             --artifacts mac-quarantine-artifacts

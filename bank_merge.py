@@ -30,6 +30,7 @@ UI_FONT = 'Helvetica' if sys.platform == 'darwin' else 'Microsoft YaHei UI'
 
 SOURCES = ()
 HEADER = ['Date', 'SERVICE FEE', 'Amount', 'DESCRIPTION', 'REFERENCE', 'Balance', 'CHEQUE NUMBER']
+EXCLUDED_HEADER = ['来源文件', '原始行号', '账户编号', '日期', '金额', '说明', '参考号']
 ZERO = Decimal('0.00')
 
 
@@ -105,8 +106,8 @@ def parse_source(path: Path, *, profiles=None, date_order='DMY', qif_date_order=
         try: tables = bank_formats.load_tables(path)
         except (bank_formats.FormatError,ValueError,zipfile.BadZipFile,ET.ParseError,KeyError,IndexError,OverflowError) as exc:
             raise InputError(f'{path.name}：无法读取 Excel 文件：{exc}') from exc
-        if any(next((row for row in rows if any(c.strip() for c in row)), [])[:7] == HEADER for _, rows in tables):
-            raise InputError(f'{path.name}：这是 IQ 导入成品，不应再次当作原始银行流水合并')
+        if any(next((row for row in rows if any(c.strip() for c in row)), [])[:7] in (HEADER, EXCLUDED_HEADER) for _, rows in tables):
+            raise InputError(f'{path.name}：这是 IQ 导入成品或月份筛选核查文件，不应再次当作原始银行流水合并')
         if len(tables)==1:
             rows=tables[0][1]
             nonempty=[r for r in rows if any(c.strip() for c in r)]
@@ -120,8 +121,8 @@ def parse_source(path: Path, *, profiles=None, date_order='DMY', qif_date_order=
         rows, digest, encoding = read_csv(path)
         nonempty = [(n, r) for n, r in enumerate(rows, 1) if any(c.strip() for c in r)]
         widths = {len(r) for _, r in nonempty}
-        if nonempty and nonempty[0][1][:7] == HEADER:
-            raise InputError(f'{path.name}：这是 IQ 导入成品，不应再次当作原始银行流水合并')
+        if nonempty and nonempty[0][1][:7] in (HEADER, EXCLUDED_HEADER):
+            raise InputError(f'{path.name}：这是 IQ 导入成品或月份筛选核查文件，不应再次当作原始银行流水合并')
         legacy = any(len(r)>=3 and r[2].strip()=='BRANCH' for _,r in nonempty)
         if legacy:
             if widths == {7}:
@@ -395,10 +396,10 @@ def choose_sources(input_folder: Path | None = None, files=None, reference: Path
                     tables = bank_formats.load_tables(path)
                 except (bank_formats.FormatError,ValueError,zipfile.BadZipFile,ET.ParseError,KeyError,IndexError,OverflowError) as exc:
                     raise InputError(f'{path.name}：无法读取 Excel 文件：{exc}') from exc
-                if any(next((row for row in rows if any(c.strip() for c in row)), [])[:7] == HEADER for _, rows in tables):
+                if any(next((row for row in rows if any(c.strip() for c in row)), [])[:7] in (HEADER, EXCLUDED_HEADER) for _, rows in tables):
                     skipped.append(path.name)
                     continue
-            if (reference and path.resolve() == reference.expanduser().resolve()) or first[:7] == HEADER or first[:2] in (['ERP行号', '来源文件'],['交易位置','字段']):
+            if (reference and path.resolve() == reference.expanduser().resolve()) or first[:7] in (HEADER, EXCLUDED_HEADER) or first[:2] in (['ERP行号', '来源文件'],['交易位置','字段']):
                 skipped.append(path.name)
                 continue
             paths.append(path)
@@ -418,12 +419,13 @@ def choose_sources(input_folder: Path | None = None, files=None, reference: Path
 
 def prepare(input_folder: Path | None = None, period: str = '', reference: Path | None = None, *, files=None, date_order='DMY', profiles=None, qif_date_order='AUTO'):
     paths, skipped = choose_sources(input_folder, files, reference)
-    transactions, summaries = [], []
+    transactions, summaries, source_transactions = [], [], []
     for path in paths:
         tx, summary = parse_source(path, profiles=profiles, date_order=date_order, qif_date_order=qif_date_order)
         summary['path'] = str(path)
         transactions.extend(tx)
         summaries.append(summary)
+        source_transactions.append(tx)
     accounts = [s['account'] for s in summaries]
     if len(set(accounts)) != len(accounts):
         raise InputError('所选文件中有重复账户，请核实是否选入同一账户的重复导出文件')
@@ -438,7 +440,7 @@ def prepare(input_folder: Path | None = None, period: str = '', reference: Path 
     period = period.strip()
     if not period:
         if len(months) != 1:
-            raise InputError(f'交易涉及多个月份：{", ".join(months)}；请分别处理各月银行流水')
+            raise InputError(f'交易涉及多个月份：{", ".join(months)}；请在月份栏填写 YYYY-MM，筛选需要的月份')
         period = months[0]
     if not re.fullmatch(r'\d{4}-\d{2}', period):
         raise InputError('月份格式无效：请留空自动识别，或填写 YYYY-MM（例如 2026-09），不能只填 8 或 9')
@@ -446,11 +448,33 @@ def prepare(input_folder: Path | None = None, period: str = '', reference: Path 
         datetime.strptime(period + '-01', '%Y-%m-%d')
     except ValueError as exc:
         raise InputError('月份无效') from exc
-    if months != [period]:
-        raise InputError(f'交易月份 {", ".join(months)} 与指定月份 {period} 不一致；不会静默筛掉交易')
+    input_count = len(transactions)
+    excluded = [t for t in transactions if t.date.strftime('%Y-%m') != period]
+    transactions = [t for t in transactions if t.date.strftime('%Y-%m') == period]
+    if not transactions:
+        raise InputError(f'指定月份 {period} 没有交易；源流水包含月份：{", ".join(months)}。未生成导入文件')
+    excluded_by_month = dict(sorted(Counter(t.date.strftime('%Y-%m') for t in excluded).items()))
+    for summary, source_tx in zip(summaries, source_transactions):
+        selected = [t for t in source_tx if t.date.strftime('%Y-%m') == period]
+        rejected = [t for t in source_tx if t.date.strftime('%Y-%m') != period]
+        summary.update(selected_count=len(selected),
+                       selected_net=format(sum((t.amount for t in selected), ZERO), '.2f'),
+                       excluded_count=len(rejected),
+                       excluded_net=format(sum((t.amount for t in rejected), ZERO), '.2f'),
+                       validation_scope='full_source_export')
+    month_filter = {'applied': bool(excluded), 'period': period, 'source_months': months,
+                    'input_count': input_count, 'included_count': len(transactions),
+                    'excluded_count': len(excluded), 'excluded_by_month': excluded_by_month}
+    excluded_details = [{'source': t.source, 'source_row': t.source_row, 'account': t.account,
+                         'date': t.date.strftime('%Y-%m-%d'), 'amount': format(t.amount, '.2f'),
+                         'description': t.description, 'reference': t.reference} for t in excluded]
     counts = Counter(t.key() for t in transactions)
     duplicates = [key for key, count in counts.items() if count > 1]
     warnings = [f"{s['file']}：{note}" for s in summaries for note in s.get('validation_notes',[])]
+    if excluded:
+        breakdown = '、'.join(f'{month}：{count} 笔' for month, count in excluded_by_month.items())
+        warnings.insert(0, f'按 {period} 筛选：源流水 {input_count} 笔，保留 {len(transactions)} 笔，排除 {len(excluded)} 笔（{breakdown}）。详情见“月份筛选排除.csv”。')
+        warnings.append('源文件余额校验覆盖完整导出期间；本月只统计筛选后的交易，未另行核验本月月初和月末余额。')
     if duplicates:
         warnings.append(f'{len(duplicates)} 组日期、金额、说明、参考号完全相同的交易；已保留所有记录，未自动去重。')
     zero_count = sum(t.amount == ZERO for t in transactions)
@@ -472,7 +496,9 @@ def prepare(input_folder: Path | None = None, period: str = '', reference: Path 
               'total_out': format(sum((-t.amount for t in transactions if t.amount < 0), ZERO), '.2f'),
               'net': format(net, '.2f'), 'source_count': len(summaries), 'sources': summaries,
               'skipped_csv_files': skipped,
-              'warnings': warnings, 'reference_comparison': comparison}
+              'warnings': warnings, 'reference_comparison': comparison,
+              'month_filter': month_filter, 'excluded_transactions': excluded_details,
+              'included_source_count': sum(s['selected_count'] > 0 for s in summaries)}
     return transactions, report
 
 
@@ -522,6 +548,14 @@ def write_result(transactions, report, output_root: Path):
     except bank_xlsx.XlsxExportError as exc:
         raise InputError(str(exc)) from exc
     write_csv(destination / import_name, expected)
+    excluded_details = report.get('excluded_transactions', [])
+    if excluded_details:
+        exclusion_name = '月份筛选排除.csv'
+        exclusion_rows = [EXCLUDED_HEADER] + [[t['source'], t['source_row'], t['account'], t['date'],
+                                             t['amount'], t['description'], t['reference']]
+                                            for t in excluded_details]
+        write_csv(destination / exclusion_name, exclusion_rows, 'utf-8-sig')
+        report['generated_files']['excluded_transactions'] = exclusion_name
     audit_rows = [['ERP行号', '来源文件', '原始行号', '账户编号', '日期', '金额', '说明', '参考号']]
     for n, t in enumerate(transactions, 3):
         audit_rows.append([n, t.source, t.source_row, t.account, t.date.strftime('%Y-%m-%d'),
@@ -531,11 +565,12 @@ def write_result(transactions, report, output_root: Path):
     lines = [f"银行 CSV 合并校验报告　{report['period']}", '',
              f"流水文件数：{len(report['sources'])}", f"交易笔数：{report['transaction_count']}", f"流入合计：{report['total_in']}",
              f"流出合计：{report['total_out']}", f"净变动：{report['net']}", '',
-             '来源文件 / 笔数 / 期初 / 净变动 / 期末 / 余额差额']
+             '完整源流水余额校验（覆盖各原始文件的完整导出期间）：',
+             '来源文件 / 源交易笔数 / 源期初 / 源净变动 / 源期末 / 余额差额']
     for s in report['sources']:
         lines.append(f"{s['file']} / {s['count']} / {s['opening']} / {s['net']} / {s['closing']} / {s['balance_difference']}")
     fully_balanced = all(s['balance_difference']=='0.00' for s in report['sources'])
-    lines += ['', '余额差额 = 期初 + 本期交易净额 - 期末。' + ('本次各账户均已核平。' if fully_balanced else '部分文件缺少独立余额，未完成完整核平，请查看各文件状态及提示。'),
+    lines += ['', '源文件余额差额 = 源期初 + 源文件交易净额 - 源期末。' + ('完整源流水各账户均已核平。' if fully_balanced else '部分源文件缺少独立余额，未完成完整核平，请查看各文件状态及提示。'),
               '只合并真实交易，不导入账户元数据、期初期末余额及空行；HIST 标记的余额行同样排除。',
               f"IQ 要求的顺序：表头 → 月初日期 {expected[1][0]} → 所有交易 → 月末日期 {expected[-1][0]}。",
               '月初和月末各一行，除日期外其余六列留空；这两行不计入交易笔数和金额合计。',
@@ -546,6 +581,15 @@ def write_result(transactions, report, output_root: Path):
               'SERVICE FEE、Balance、CHEQUE NUMBER 按成品格式留空。',
               '内部转账两边全部保留，不相互抵消，不自动去重。',
               '本工具不执行 ERP 导入，也不修改原始文件。']
+    month_filter = report.get('month_filter', {})
+    if month_filter.get('applied'):
+        lines += ['', f"月份筛选：{report['period']}；原始交易 {month_filter['input_count']} 笔；本月输出 {month_filter['included_count']} 笔；其他月份排除 {month_filter['excluded_count']} 笔。",
+                  '排除月份：' + '、'.join(f'{month}：{count} 笔' for month, count in month_filter['excluded_by_month'].items()),
+                  '本月输出按交易日期筛选；上方期初、期末及余额差额属于完整源文件，不代表已经独立核验本月月初、月末余额。',
+                  '排除交易保存在“月份筛选排除.csv”，不会写入本月 IQ CSV 或 Excel。',
+                  '来源文件 / 本月笔数 / 本月净变动 / 排除笔数 / 排除净变动']
+        for source in report['sources']:
+            lines.append(f"{source['file']} / {source['selected_count']} / {source['selected_net']} / {source['excluded_count']} / {source['excluded_net']}")
     for source in report['sources']:
         if source.get('validation'):
             lines.append(f"余额状态：{source['file']} — {source['validation']}")
@@ -594,7 +638,7 @@ def gui():
     from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title('银行流水合并工具 v5.4.2')
+    root.title('银行流水合并工具 v5.5')
     root.geometry('1020x730')
     root.minsize(950, 650)
     frame = ttk.Frame(root, padding=22)
@@ -663,7 +707,7 @@ def gui():
     controls.grid(row=8, column=0, sticky='ew', pady=(16, 10))
     ttk.Label(controls, text='月份').pack(side='left')
     ttk.Entry(controls, textvariable=period, width=12).pack(side='left', padx=8)
-    ttk.Label(controls, text='留空自动识别，或填写 YYYY-MM').pack(side='left')
+    ttk.Label(controls, text='留空识别单月；填写 YYYY-MM 筛选该月').pack(side='left')
     ttk.Label(controls,text='  日期顺序').pack(side='left')
     ttk.Combobox(controls,textvariable=date_order,values=('DMY','MDY','AUTO'),state='readonly',width=6).pack(side='left',padx=5)
     status = tk.StringVar(value='点击“选择流水…”可多选 CSV；也可选择文件夹。不会修改原文件或操作 ERP。')
@@ -685,7 +729,10 @@ def gui():
             tx, report = prepare(selection['folder'], period.get(), Path(reference.get()) if reference.get().strip() else None, files=selection['files'], date_order=date_order.get(), qif_date_order=qif_date_order.get())
             path = write_result(tx, report, Path(output.get()))
             destination['path'] = path
-            status.set(f"已合并 {len(report['sources'])} 份流水、{report['transaction_count']} 笔交易；{'有提示，请查看报告' if report['warnings'] else '各账户余额均核平'}。")
+            if report.get('month_filter', {}).get('applied'):
+                status.set(f"已筛选 {report['period']}：保留 {report['transaction_count']} 笔，排除其他月份 {report['month_filter']['excluded_count']} 笔；源文件余额校验及排除明细见报告。")
+            else:
+                status.set(f"已合并 {len(report['sources'])} 份流水、{report['transaction_count']} 笔交易；{'有提示，请查看报告' if report['warnings'] else '各账户余额均核平'}。")
             display((path / '校验报告.txt').read_text(encoding='utf-8-sig') + '\n\n结果位置：\n' + str(path))
         except (InputError, OSError, csv.Error, RuntimeError) as exc:
             destination['path'] = None
@@ -729,7 +776,7 @@ def gui():
             messagebox.showerror('无法打开支持范围', '没有找到支持范围说明。请保留完整工具文件夹后重试。', parent=root)
             return
         window = tk.Toplevel(root)
-        window.title('支持范围 · 银行流水工具 v5.4.2')
+        window.title('支持范围 · 银行流水工具 v5.5')
         window.geometry('960x720')
         window.minsize(740, 520)
         window.transient(root)
@@ -771,7 +818,7 @@ def main():
     inputs.add_argument('--input', type=Path, help='原始 CSV 文件夹，自动识别，不限制数量和名称')
     inputs.add_argument('--files', type=Path, nargs='+', help='一份或多份原始银行 CSV')
     parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parent / 'results')
-    parser.add_argument('--period', default='', help='YYYY-MM，省略则从交易自动识别')
+    parser.add_argument('--period', default='', help='YYYY-MM：仅导出该月；省略时自动识别单月，跨月需明确填写')
     parser.add_argument('--reference', type=Path, help='可选的人工成品，用于逐笔对照')
     parser.add_argument('--date-order',choices=('DMY','MDY','AUTO'),default='DMY')
     parser.add_argument('--qif-date-order',choices=('AUTO','MDY','DMY'),default='AUTO',help='QIF 专用；AUTO 遇到日/月歧义时停止，FNB 官方 QIF 为 MDY')

@@ -28,6 +28,7 @@ def workflow_child(args, app, screenshot_window, *, require_macos=True):
     custom = work / "Synthetic opaque layout.csv"
     reused = work / "Synthetic next month different filename.csv"
     qif = work / "Synthetic explicit QIF date order.qif"
+    mixed = work / "Synthetic October November December.csv"
     standard.write_text(
         "Date,Description,Amount,Balance,Account Number\n"
         ",Opening balance,,1000,000789\n"
@@ -50,7 +51,16 @@ def workflow_child(args, app, screenshot_window, *, require_macos=True):
         ",Closing balance,,1425,000789\n", encoding="utf-8",
     )
     qif.write_text('!Type:Bank\nD10/03/2026\nT30.00\nN1\nMSYNTHETIC QIF RECEIPT\n^\nD10/14/2026\nT-5.00\nN2\nMSYNTHETIC QIF PAYMENT\n^\n', encoding='utf-8')
-    sources = (standard, custom, reused, qif)
+    mixed.write_text(
+        "Date,Description,Amount,Balance,Account Number,Reference\n"
+        ",Opening balance,,1000,000321,\n"
+        "2026-10-31T23:59:59,SYNTHETIC OCTOBER,10,1010,000321,OUT-OCT\n"
+        "2026-11-01T00:00:00,SYNTHETIC NOVEMBER FIRST,200,1210,000321,NOV-FIRST\n"
+        "2026-11-30T23:59:59,SYNTHETIC NOVEMBER LAST,-50,1160,000321,NOV-LAST\n"
+        "2026-12-01T00:00:00,SYNTHETIC DECEMBER,7,1167,000321,OUT-DEC\n"
+        ",Closing balance,,1167,000321,\n", encoding="utf-8",
+    )
+    sources = (standard, custom, reused, qif, mixed)
     original_hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
     # Reject a fixture that has accidentally become auto-recognizable; otherwise
     # profile persistence/reuse would not actually be tested.
@@ -252,6 +262,61 @@ def workflow_child(args, app, screenshot_window, *, require_macos=True):
         result['checks'].append({'action':'QIF-explicit-date-order','default_ambiguity_blocked':True,
                                  'selected':'MDY','net':'25.00','missing_balances_disclosed':True,
                                  'boundary_rows_blank_except_date':True,'sources_unchanged':True})
+        choose(mixed, generate_selected_month)
+
+    def generate_selected_month():
+        root = state['root']
+        assert '已识别' in log_text() and '需要处理' not in log_text(), 'Mixed-month source did not pass full-source precheck'
+        month_labels = [w for w in widgets(root) if isinstance(w, ttk.Label) and w.cget('text') == '月份']
+        assert len(month_labels) == 1, 'Could not identify the real month-input control'
+        month_entries = [w for w in month_labels[0].master.winfo_children()
+                         if isinstance(w, ttk.Entry) and not isinstance(w, ttk.Combobox)]
+        assert len(month_entries) == 1 and month_entries[0].get() == '', 'Expected the initially blank month input'
+        month_entries[0].insert(0, '2026-11')
+        button(root, '校验并生成').invoke()
+        runs = sorted(output.glob('*/校验数据.json'))
+        assert len(runs) == 5, 'Month-filter Generate did not create exactly one new result'
+        current = runs[-1]
+        report = json.loads(current.read_text(encoding='utf-8'))
+        assert report['period'] == '2026-11' and report['transaction_count'] == 2
+        assert report['net'] == '150.00'
+        assert report['month_filter'] == {
+            'applied': True, 'period': '2026-11',
+            'source_months': ['2026-10', '2026-11', '2026-12'],
+            'input_count': 4, 'included_count': 2, 'excluded_count': 2,
+            'excluded_by_month': {'2026-10': 1, '2026-12': 1},
+        }, report
+        source = report['sources'][0]
+        assert (source['count'], source['opening'], source['net'], source['closing'], source['balance_difference']) == (4, '1000.00', '167.00', '1167.00', '0.00'), source
+        assert (source['selected_count'], source['selected_net'], source['excluded_count']) == (2, '150.00', 2), source
+        assert source['validation_scope'] == 'full_source_export', source
+        with (current.parent / 'ERP_import_2026-11.csv').open(encoding='utf-8-sig', newline='') as handle:
+            rows = list(csv.reader(handle))
+        assert len(rows) == 5 and rows[0] == app.HEADER
+        assert rows[1] == ['01/11/2026'] + [''] * 6
+        assert rows[-1] == ['30/11/2026'] + [''] * 6
+        assert [row[0] for row in rows[2:-1]] == ['01/11/2026', '30/11/2026']
+        assert [row[2] for row in rows[2:-1]] == ['200.00', '-50.00']
+        assert [row[4] for row in rows[2:-1]] == ['NOV-FIRST', 'NOV-LAST']
+        assert (current.parent / 'ERP_import_2026-11.xlsx').is_file()
+        with (current.parent / '月份筛选排除.csv').open(encoding='utf-8-sig', newline='') as handle:
+            exclusions = list(csv.reader(handle))
+        assert len(exclusions) == 3
+        assert [row[3] for row in exclusions[1:]] == ['2026-10-31', '2026-12-01']
+        assert [row[6] for row in exclusions[1:]] == ['OUT-OCT', 'OUT-DEC']
+        statuses = [root.getvar(w.cget('textvariable')) for w in widgets(root)
+                    if isinstance(w, ttk.Label) and w.cget('textvariable')]
+        status = next((text for text in statuses if '已筛选 2026-11' in text), '')
+        assert '保留 2 笔' in status and '排除其他月份 2 笔' in status, statuses
+        assert '完整源流水余额校验' in log_text()
+        assert '不代表已经独立核验本月月初、月末余额' in log_text()
+        assert original_hashes == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
+        result['checks'].append({'action': 'month-filter-Generate', 'period': '2026-11',
+                                 'included_count': 2, 'excluded_count': 2,
+                                 'net': '150.00', 'full_source_net': '167.00',
+                                 'full_source_balance_distinguished': True,
+                                 'boundary_rows_blank_except_date': True,
+                                 'gui_status': status, 'sources_unchanged': True})
         optional_screenshot(state["root"], "generated")
         state["finished"] = True
         state["root"].destroy()

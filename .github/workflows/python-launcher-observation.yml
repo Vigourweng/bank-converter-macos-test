@@ -1,4 +1,4 @@
-name: v5.4.2 Mac source launcher checks
+name: v5.5 Mac source launcher checks
 
 on:
   workflow_dispatch:
@@ -56,7 +56,7 @@ jobs:
           /usr/sbin/spctl --assess --type install --verbose=4 "$package" 2>&1 | tee python-launcher-artifacts/installer-gatekeeper.txt
           sudo /usr/sbin/installer -pkg "$package" -target / 2>&1 | tee python-launcher-artifacts/installer-output.txt
 
-      - name: Build the reviewed v5.4.2 release using the runner system Python
+      - name: Build the reviewed v5.5 release using the runner system Python
         shell: bash
         run: |
           set -euo pipefail
@@ -70,7 +70,7 @@ jobs:
           set -euo pipefail
           /usr/bin/python3 -X utf8 -B tests/run_python_launcher_check.py \
             --package dist/bank-converter.zip \
-            --expected-package-sha256 83e85dcf14c3d42ade83e04cac30e213fe67dbb06cc1e30df567eec036594997 \
+            --expected-package-sha256 c5fde3e789c1098e304c3513be87ba7f9cbae8d006b64b7f0b545b3e916f7d65 \
             --wrapper tests/start_mac.pyw \
             --expected-wrapper-sha256 5b2dd17225d7c5583b5c29a09aa42da567248be9dd17230112d9447b9f6ea90f \
             --case '${{ matrix.case }}' \
